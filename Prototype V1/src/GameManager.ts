@@ -9,6 +9,7 @@ import { type Cell } from "./Grid";
 import { type PlayerClass } from "./PlayerClass";
 import { AudioManager } from "./AudioManager";
 import { getUniqueBotName } from "./BotNames";
+import { type PlayerTargetInfo, type TargetStrategyType } from "./TargetStrategy";
 
 // Visual Effects System
 export interface Particle {
@@ -95,9 +96,11 @@ export class GameManager {
   private gridSyncTimer: number = 0;
   private pieceSyncTimer: number = 0;
   private scoreSyncTimer: number = 0;
+  private targetRefreshTimer: number = 0;
   private readonly GRID_SYNC_INTERVAL = 500;   // Send grid every 500ms
   private readonly PIECE_SYNC_INTERVAL = 100;   // Send piece every 100ms
   private readonly SCORE_SYNC_INTERVAL = 300;   // Send score every 300ms
+  private readonly TARGET_REFRESH_INTERVAL = 150; // Re-evaluate dynamic smart targeting every 150ms
 
   constructor(renderFn: () => void) {
     this.renderFn = renderFn;
@@ -215,13 +218,8 @@ export class GameManager {
     }
 
     if (this.players[myIndex]) {
-      const myTeam = this.players[myIndex].team;
-      const defaultOpponentIdx = this.players.findIndex(
-        (p, idx) => idx !== myIndex && (!this.isTeamMode || p.team !== myTeam)
-      );
-      if (defaultOpponentIdx >= 0) {
-        this.players[myIndex].selectedTargetIndex = defaultOpponentIdx;
-      }
+      this.players[myIndex].targetStrategy.setStrategy('AUTO');
+      this.refreshSmartTarget(this.players[myIndex], true);
     }
 
     // Wire up network callbacks for receiving opponent state
@@ -274,8 +272,11 @@ export class GameManager {
       if (playerIndex < this.players.length && playerIndex !== myIndex) {
         this.players[playerIndex].isToppedOut = true;
         const myPlayer = this.players[myIndex];
-        if (myPlayer && myPlayer.selectedTargetIndex === playerIndex) {
-          this.cycleClassTarget(myPlayer);
+        if (myPlayer) {
+          myPlayer.recentAttackers.delete(playerIndex);
+          if (myPlayer.selectedTargetIndex === playerIndex) {
+            this.refreshSmartTarget(myPlayer);
+          }
         }
       }
     };
@@ -295,8 +296,11 @@ export class GameManager {
         if (resolvedIndex >= 0 && this.players[resolvedIndex]) {
           this.players[resolvedIndex].isToppedOut = true;
           const myPlayer = this.players[myIndex];
-          if (myPlayer && myPlayer.selectedTargetIndex === resolvedIndex) {
-            this.cycleClassTarget(myPlayer);
+          if (myPlayer) {
+            myPlayer.recentAttackers.delete(resolvedIndex);
+            if (myPlayer.selectedTargetIndex === resolvedIndex) {
+              this.refreshSmartTarget(myPlayer);
+            }
           }
         }
         if (isForLocalPlayer) {
@@ -311,8 +315,11 @@ export class GameManager {
           this.players[resolvedIndex].battleRoyalEliminated = true;
           (this.players[resolvedIndex] as any).isCulled = true;
           const myPlayer = this.players[myIndex];
-          if (myPlayer && myPlayer.selectedTargetIndex === resolvedIndex) {
-            this.cycleClassTarget(myPlayer);
+          if (myPlayer) {
+            myPlayer.recentAttackers.delete(resolvedIndex);
+            if (myPlayer.selectedTargetIndex === resolvedIndex) {
+              this.refreshSmartTarget(myPlayer);
+            }
           }
         }
         if (isForLocalPlayer) {
@@ -349,8 +356,11 @@ export class GameManager {
       if (discIndex >= 0 && this.players[discIndex]) {
         this.players[discIndex].isToppedOut = true;
         const myPlayer = this.players[myIndex];
-        if (myPlayer && myPlayer.selectedTargetIndex === discIndex) {
-          this.cycleClassTarget(myPlayer);
+        if (myPlayer) {
+          myPlayer.recentAttackers.delete(discIndex);
+          if (myPlayer.selectedTargetIndex === discIndex) {
+            this.refreshSmartTarget(myPlayer);
+          }
         }
       }
       this.renderFn();
@@ -365,11 +375,14 @@ export class GameManager {
         // If it's a remote player we don't own, ignore it (we only process our own state and our bots' state)
         if (targetPlayer !== this.players[myIndex] && !(targetPlayer as any).botId) return;
 
-        if (fromIndex !== undefined) {
-          targetPlayer.lastAttackerIndex = fromIndex;
+        const isStartGarbage = fromIndex === -1;
+        if (!isStartGarbage && fromIndex !== undefined && fromIndex >= 0 && fromIndex !== resolvedIdx) {
+          targetPlayer.recordIncomingAttack(fromIndex, `+${count} GARBAGE`, count);
+          if (targetPlayer === this.players[myIndex] && targetPlayer.targetStrategy.getStrategy() === 'RETALIATE') {
+            this.refreshSmartTarget(targetPlayer);
+          }
         }
 
-        const isStartGarbage = fromIndex === -1;
         const isSolidSuddenDeath = Boolean(options?.solid || options?.unClearable);
         if (!isStartGarbage && !isSolidSuddenDeath && targetPlayer.shieldActive) {
           targetPlayer.shieldActive = false;
@@ -385,9 +398,9 @@ export class GameManager {
           this.spawnBoardFloatingText(resolvedIdx, `🛡 FORTIFY BLOCKED! (${targetPlayer.fortifyCharges} LEFT)`, 150, 13 * 30, '#00FF88', 13);
           return;
         }
-        if (!isSolidSuddenDeath && targetPlayer.reflectGarbage && fromIndex !== undefined) {
+        if (!isSolidSuddenDeath && targetPlayer.reflectGarbage && fromIndex !== undefined && fromIndex >= 0) {
           targetPlayer.reflectGarbage = false;
-          this.network?.sendReflectedGarbage(fromIndex, count);
+          this.network?.sendReflectedGarbage(fromIndex, count, (targetPlayer as any).botId);
           this.spawnBoardFloatingText(resolvedIdx, `⚡ REFLECTED ${count} LINES!`, 150, 13 * 30, '#FF1493', 14);
           return;
         }
@@ -426,8 +439,12 @@ export class GameManager {
             this.players[idx].isToppedOut = true;
             this.players[idx].battleRoyalEliminated = true;
             (this.players[idx] as any).isCulled = true;
+            this.players[myIndex]?.recentAttackers.delete(idx);
           }
         }
+      }
+      if (this.players[myIndex]) {
+        this.refreshSmartTarget(this.players[myIndex]);
       }
       this.renderFn();
     };
@@ -447,6 +464,21 @@ export class GameManager {
 
       if (!targetPlayer || targetPlayer.isToppedOut) return;
       if (targetPlayer !== this.players[myIndex] && !(targetPlayer as any).botId) return;
+
+      const isOffensiveEffect =
+        effect.type === 'QUICKSILVER' ||
+        effect.type === 'CHAOS' ||
+        effect.type === 'SPRINT' ||
+        effect.type === 'SCRAMBLE' ||
+        effect.type === 'GRID_SHIFT' ||
+        effect.type === 'ABILITY_FREEZE';
+
+      if (isOffensiveEffect && effect.fromIndex !== undefined && effect.fromIndex >= 0 && effect.fromIndex !== resolvedIdx) {
+        targetPlayer.recordIncomingAttack(effect.fromIndex, effect.type.replace('_', ' '), 0);
+        if (targetPlayer === this.players[myIndex] && targetPlayer.targetStrategy.getStrategy() === 'RETALIATE') {
+          this.refreshSmartTarget(targetPlayer);
+        }
+      }
 
       if (effect.type === 'QUICKSILVER') {
         const dur = effect.durationMs ?? BULLET_TIME_DURATION_MS;
@@ -636,6 +668,8 @@ export class GameManager {
       player.koStampTimer = Math.max(0, player.koStampTimer - dt);
       player.abilityFreezeTimer = Math.max(0, player.abilityFreezeTimer - dt);
       player.shieldDeflectTimer = Math.max(0, player.shieldDeflectTimer - dt);
+      player.attackerAlertTimer = Math.max(0, player.attackerAlertTimer - dt);
+      player.attackerFlashTimer = Math.max(0, player.attackerFlashTimer - dt);
       if (player.shieldTimer > 0) {
         player.shieldTimer = Math.max(0, player.shieldTimer - dt);
         if (player.shieldTimer === 0 && player.shieldActive) {
@@ -762,6 +796,19 @@ export class GameManager {
 
       // Active Drop & Input
       this.handleActiveDrop(player, dt);
+    }
+
+    // Dynamically re-evaluate smart targeting (LEADER / RUNAWAY_LEADER / DANGER / RETALIATE)
+    if (this.state === GameState.PLAYING && this.players.length > 1) {
+      this.targetRefreshTimer += dt;
+      if (this.targetRefreshTimer >= this.TARGET_REFRESH_INTERVAL) {
+        this.targetRefreshTimer = 0;
+        const localIdx = this.isOnline ? this.myPlayerIndex : 0;
+        const localPlayer = this.players[localIdx];
+        if (localPlayer && !localPlayer.isToppedOut) {
+          this.refreshSmartTarget(localPlayer, false);
+        }
+      }
     }
 
     // Update visual effects
@@ -1056,6 +1103,22 @@ export class GameManager {
       this.cycleClassTarget(player);
       return;
     }
+    if (action === InputAction.TARGET_MODE_1) {
+      this.setPlayerTargetStrategy(player, 'AUTO');
+      return;
+    }
+    if (action === InputAction.TARGET_MODE_2) {
+      this.setPlayerTargetStrategy(player, 'RETALIATE');
+      return;
+    }
+    if (action === InputAction.TARGET_MODE_3) {
+      this.setPlayerTargetStrategy(player, 'LEADER');
+      return;
+    }
+    if (action === InputAction.TARGET_MODE_4) {
+      this.setPlayerTargetStrategy(player, 'DANGER');
+      return;
+    }
 
     if (!player.currentPiece) return;
 
@@ -1110,7 +1173,8 @@ export class GameManager {
 
     if (slot === 'Q') {
       if (player.playerClass === 'SPEEDSTER') {
-        this.sendOrApplyClassEffect(player, { type: 'SPRINT', amount: 3, targetIndex: player.selectedTargetIndex ?? undefined });
+        const targetIdx = this.resolveOffensiveTargetIndex(player);
+        this.sendOrApplyClassEffect(player, { type: 'SPRINT', amount: 3, targetIndex: targetIdx ?? undefined });
         player.abilityCooldowns.Q = 12_000;
         this.spawnBoardFloatingText(pIdx, '⚡ [Q] SPRINT LAUNCHED!', 150, 12 * 30, '#00E5FF', 12);
       } else if (player.playerClass === 'TANK') {
@@ -1118,7 +1182,8 @@ export class GameManager {
         player.abilityCooldowns.Q = CLASS_Q_COOLDOWN_MS;
         this.spawnBoardFloatingText(pIdx, '🛡 [Q] FORTIFY (2 CHARGES)!', 150, 12 * 30, '#00FF88', 12);
       } else if (player.playerClass === 'SABOTEUR') {
-        this.sendOrApplyClassEffect(player, { type: 'SCRAMBLE', amount: 5, targetIndex: player.selectedTargetIndex ?? undefined });
+        const targetIdx = this.resolveOffensiveTargetIndex(player);
+        this.sendOrApplyClassEffect(player, { type: 'SCRAMBLE', amount: 5, targetIndex: targetIdx ?? undefined });
         player.abilityCooldowns.Q = 12_000;
         this.spawnBoardFloatingText(pIdx, '🎲 [Q] SCRAMBLE SENT!', 150, 12 * 30, '#B026FF', 12);
       } else if (player.playerClass === 'SUPPORT') {
@@ -1169,7 +1234,8 @@ export class GameManager {
         if (player.gridShiftUsed) return;
         player.gridShiftUsed = true;
         player.gridShiftUsedLevel = level;
-        this.sendOrApplyClassEffect(player, { type: 'GRID_SHIFT', direction: Math.random() < 0.5 ? -1 : 1, targetIndex: player.selectedTargetIndex ?? undefined });
+        const targetIdx = this.resolveOffensiveTargetIndex(player);
+        this.sendOrApplyClassEffect(player, { type: 'GRID_SHIFT', direction: Math.random() < 0.5 ? -1 : 1, targetIndex: targetIdx ?? undefined });
         this.spawnBoardFloatingText(pIdx, '⇄ [E] GRID SHIFT SENT!', 150, 12 * 30, '#FFD700', 12);
       } else if (player.playerClass === 'SUPPORT') {
         if (player.nextPiece) {
@@ -1217,6 +1283,146 @@ export class GameManager {
     }
   }
 
+  private isOpponentValidForAttack(observer: Player, candidateIndex: number): boolean {
+    if (candidateIndex < 0 || candidateIndex >= this.players.length) return false;
+    const candidate = this.players[candidateIndex];
+    if (!candidate || candidate === observer) return false;
+    if (candidate.isToppedOut || candidate.battleRoyalEliminated || Boolean((candidate as any).isCulled)) return false;
+    return this.isTeamMode ? candidate.team !== observer.team : true;
+  }
+
+  private buildTargetTelemetryFor(observer: Player, now: number = Date.now()): PlayerTargetInfo[] {
+    observer.pruneRecentAttackers(now);
+    return this.players.map((p, index) => {
+      const isEliminated = p.isToppedOut || p.battleRoyalEliminated || Boolean((p as any).isCulled);
+      const attackerInfo = observer.recentAttackers.get(index);
+      return {
+        id: p.id,
+        index,
+        score: p.scoreManager.score,
+        team: p.team,
+        state: isEliminated ? 'spectating' : 'playing',
+        boardHeight: isEliminated ? 0 : this.getMaxColumnHeight(p),
+        isRecentAttacker: Boolean(attackerInfo && !isEliminated),
+        lastAttackedAt: attackerInfo?.lastHitAt,
+      };
+    });
+  }
+
+  public refreshSmartTarget(player: Player, rerollRandom: boolean = false): number | null {
+    if (this.state === GameState.TUTORIAL) {
+      player.selectedTargetIndex = this.players.length > 1 ? 1 : null;
+      return player.selectedTargetIndex;
+    }
+
+    const myIndex = this.players.indexOf(player);
+    if (myIndex < 0) return null;
+
+    const isBot = Boolean(player.bot || (player as any).botId);
+    if (this.battleRoyalMode && isBot && player.playerClass === 'SUPPORT') {
+      player.selectedTargetIndex = myIndex;
+      return myIndex;
+    }
+
+    // Preserve TDM Support's ally target if manually pinned to a living teammate
+    if (
+      this.isTeamMode &&
+      player.playerClass === 'SUPPORT' &&
+      player.targetStrategy.getStrategy() === 'MANUAL' &&
+      player.selectedTargetIndex !== null
+    ) {
+      const ally = this.players[player.selectedTargetIndex];
+      if (ally && !ally.isToppedOut && ally.team === player.team && player.selectedTargetIndex !== myIndex) {
+        return player.selectedTargetIndex;
+      }
+    }
+
+    const now = Date.now();
+    const telemetry = this.buildTargetTelemetryFor(player, now);
+    const resolved = player.targetStrategy.resolveTarget(
+      myIndex,
+      player.team,
+      this.isTeamMode,
+      telemetry,
+      {
+        myScore: player.scoreManager.score,
+        lastAttackerIndex: player.lastAttackerIndex,
+        rerollRandom,
+        now,
+      }
+    );
+
+    player.selectedTargetIndex = resolved ? resolved.index : null;
+    return player.selectedTargetIndex;
+  }
+
+  /**
+   * Resolves an enemy target specifically for an outgoing offensive attack
+   * (rerolling random scatter when in AUTO-RANDOM, and ensuring TDM Support
+   * still sends line-clear garbage to enemies even while healing an ally).
+   */
+  public resolveOffensiveTargetIndex(sender: Player): number | null {
+    if (this.state === GameState.TUTORIAL) {
+      return this.players.length > 1 ? 1 : null;
+    }
+    const senderIndex = this.players.indexOf(sender);
+    if (senderIndex < 0) return null;
+
+    const now = Date.now();
+    const telemetry = this.buildTargetTelemetryFor(sender, now);
+    const resolved = sender.targetStrategy.resolveTarget(
+      senderIndex,
+      sender.team,
+      this.isTeamMode,
+      telemetry,
+      {
+        myScore: sender.scoreManager.score,
+        lastAttackerIndex: sender.lastAttackerIndex,
+        rerollRandom: true,
+        now,
+      }
+    );
+
+    if (
+      !(this.battleRoyalMode && (sender.bot || (sender as any).botId) && sender.playerClass === 'SUPPORT') &&
+      !(this.isTeamMode && sender.playerClass === 'SUPPORT' && sender.selectedTargetIndex !== null && this.players[sender.selectedTargetIndex]?.team === sender.team)
+    ) {
+      sender.selectedTargetIndex = resolved ? resolved.index : null;
+    }
+
+    return resolved ? resolved.index : null;
+  }
+
+  public setPlayerTargetStrategy(player: Player, strategy: TargetStrategyType, silent: boolean = false) {
+    if (this.state === GameState.TUTORIAL) return;
+    player.targetStrategy.setStrategy(strategy);
+    const resolvedIdx = this.refreshSmartTarget(player, false);
+    const pIdx = Math.max(0, this.players.indexOf(player));
+    const isLocalHuman = !player.bot && !(player as any).botId && (!this.isOnline || pIdx === this.myPlayerIndex);
+    if (!silent && isLocalHuman) {
+      AudioManager.playSfx('menuSelect');
+      const meta = player.targetStrategy.getDisplayMeta();
+      const targetName = resolvedIdx !== null && this.players[resolvedIdx] ? this.players[resolvedIdx].id : '';
+      const suffix = targetName ? ` → ${targetName}` : '';
+      this.spawnBoardFloatingText(pIdx, `🎯 ${meta.shortLabel}${suffix}`, 150, 6 * 30, meta.accentHex, 11);
+    }
+  }
+
+  public setManualTarget(player: Player, targetIndex: number) {
+    if (this.state === GameState.TUTORIAL) return;
+    if (targetIndex < 0 || targetIndex >= this.players.length) return;
+    const targetP = this.players[targetIndex];
+    if (!targetP || targetP === player || targetP.isToppedOut || targetP.battleRoyalEliminated || Boolean((targetP as any).isCulled)) return;
+    player.targetStrategy.setManualTarget(targetIndex);
+    player.selectedTargetIndex = targetIndex;
+    const pIdx = Math.max(0, this.players.indexOf(player));
+    const isLocalHuman = !player.bot && !(player as any).botId && (!this.isOnline || pIdx === this.myPlayerIndex);
+    if (isLocalHuman) {
+      AudioManager.playSfx('menuSelect');
+      this.spawnBoardFloatingText(pIdx, `📌 PINNED → ${targetP.id}`, 150, 6 * 30, '#E879F9', 11);
+    }
+  }
+
   public cycleClassTarget(player: Player) {
     if (this.state === GameState.TUTORIAL) {
       // Task 1.3: Force targeting pointer to stay locked exclusively onto the Dummy Board during tutorial
@@ -1233,47 +1439,60 @@ export class GameManager {
       return;
     }
 
-    let candidates: number[] = [];
+    const isLocalHuman = !isBot && (!this.isOnline || myIndex === this.myPlayerIndex);
+    const hasUrgentAttacker =
+      player.attackerAlertTimer > 0 &&
+      player.lastAttackerIndex !== null &&
+      this.isOpponentValidForAttack(player, player.lastAttackerIndex);
 
-    if (this.isTeamMode) {
-      const myTeam = player.team;
-      if (player.playerClass === 'SUPPORT') {
-        // Support class in TDM: Cycle living teammates first for heals/saves
-        const allyCandidates = this.players
-          .map((target, index) => ({ target, index }))
-          .filter(({ target, index }) => !target.isToppedOut && target.team === myTeam && index !== myIndex)
-          .map(({ index }) => index);
-
-        if (allyCandidates.length > 0) {
-          candidates = allyCandidates;
-        } else {
-          // If all teammates are safe/topped out, cycle enemies
-          candidates = this.players
-            .map((target, index) => ({ target, index }))
-            .filter(({ target, index }) => !target.isToppedOut && target.team !== myTeam)
-            .map(({ index }) => index);
-        }
-      } else {
-        // Offensive classes (Tank, Speedster, Saboteur, Mage): STRICTLY cycle living enemies!
-        candidates = this.players
-          .map((target, index) => ({ target, index }))
-          .filter(({ target, index }) => !target.isToppedOut && target.team !== myTeam)
-          .map(({ index }) => index);
-      }
-    } else {
-      // Free For All / 1v1: cycle any other living player
-      candidates = this.players
+    // Support class in 3v3 TDM (when not snapping to an urgent attacker): allow cycling living allies for [Q]/[R]
+    if (this.isTeamMode && player.playerClass === 'SUPPORT' && !hasUrgentAttacker) {
+      const allyCandidates = this.players
         .map((target, index) => ({ target, index }))
-        .filter(({ target, index }) => !target.isToppedOut && index !== myIndex)
+        .filter(({ target, index }) => !target.isToppedOut && target.team === player.team && index !== myIndex)
         .map(({ index }) => index);
+
+      if (allyCandidates.length > 0) {
+        const current = player.selectedTargetIndex === null ? -1 : allyCandidates.indexOf(player.selectedTargetIndex);
+        const nextAlly = allyCandidates[(current + 1) % allyCandidates.length];
+        player.targetStrategy.setManualTarget(nextAlly);
+        player.selectedTargetIndex = nextAlly;
+        if (isLocalHuman) {
+          AudioManager.playSfx('menuSelect');
+          this.spawnBoardFloatingText(myIndex, `💚 ALLY TARGET → ${this.players[nextAlly]?.id ?? ''}`, 150, 6 * 30, '#00FF88', 11);
+        }
+        return;
+      }
     }
 
-    if (!candidates.length) {
-      player.selectedTargetIndex = null;
-      return;
+    // Context-aware Smart Tab: snap to RETALIATE if under active attack, otherwise cycle smart modes
+    const { snappedToRetaliate } = player.targetStrategy.triggerContextTab(hasUrgentAttacker);
+    const resolvedIdx = this.refreshSmartTarget(player, false);
+
+    if (isLocalHuman) {
+      AudioManager.playSfx('menuSelect');
+      const meta = player.targetStrategy.getDisplayMeta();
+      const targetName = resolvedIdx !== null && this.players[resolvedIdx] ? this.players[resolvedIdx].id : '';
+      if (snappedToRetaliate) {
+        this.spawnBoardFloatingText(
+          myIndex,
+          `🛡 RETALIATING${targetName ? ` → ${targetName}` : '!'}`,
+          150,
+          6 * 30,
+          '#FF1493',
+          12
+        );
+      } else {
+        this.spawnBoardFloatingText(
+          myIndex,
+          `🎯 ${meta.shortLabel}${targetName ? ` → ${targetName}` : ''}`,
+          150,
+          6 * 30,
+          meta.accentHex,
+          11
+        );
+      }
     }
-    const current = player.selectedTargetIndex === null ? -1 : candidates.indexOf(player.selectedTargetIndex);
-    player.selectedTargetIndex = candidates[(current + 1) % candidates.length];
   }
 
   private handlePlayerToppedOutTargeting(toppedOutPlayer: Player) {
@@ -1281,19 +1500,25 @@ export class GameManager {
     if (toppedIdx < 0) return;
     for (let i = 0; i < this.players.length; i++) {
       const p = this.players[i];
+      p.recentAttackers.delete(toppedIdx);
       if (this.battleRoyalMode && p.playerClass === 'SUPPORT' && (p.bot || (p as any).botId)) {
         p.selectedTargetIndex = i;
         continue;
       }
       if (p !== toppedOutPlayer && p.selectedTargetIndex === toppedIdx) {
-        this.cycleClassTarget(p);
+        this.refreshSmartTarget(p, false);
       }
     }
   }
 
   private sendOrApplyClassEffect(player: Player, effect: { type: 'QUICKSILVER' | 'CHAOS' | 'SCRAMBLE' | 'GRID_SHIFT' | 'EARTHQUAKE' | 'GUARDIAN_ANGEL' | 'ABILITY_FREEZE' | 'SPRINT' | 'RECYCLE'; durationMs?: number; amount?: number; direction?: -1 | 1; targetIndex?: number }) {
+    const senderIdx = Math.max(0, this.players.indexOf(player));
     if (this.isOnline && this.state !== GameState.TUTORIAL) {
-      this.network?.sendClassAbility(effect);
+      this.network?.sendClassAbility({
+        ...effect,
+        strategy: player.targetStrategy.getStrategy(),
+        botId: (player as any).botId,
+      });
       return;
     }
     const opponents = this.players.filter(target => target.id !== player.id && !target.isToppedOut);
@@ -1304,6 +1529,7 @@ export class GameManager {
       const dur = effect.durationMs ?? BULLET_TIME_DURATION_MS;
       opponents.forEach(target => {
         const tIdx = this.players.indexOf(target);
+        target.recordIncomingAttack(senderIdx, 'BULLET TIME', 0);
         target.quicksilverTimer = dur;
         target.activeEffectType = 'QUICKSILVER';
         target.activeEffectTimer = dur;
@@ -1314,6 +1540,7 @@ export class GameManager {
       const dur = effect.durationMs ?? CHAOS_DURATION_MS;
       opponents.forEach(target => {
         const tIdx = this.players.indexOf(target);
+        target.recordIncomingAttack(senderIdx, 'CHAOS', 0);
         target.chaosTimer = dur;
         target.activeEffectType = 'CHAOS';
         target.activeEffectTimer = dur;
@@ -1323,6 +1550,7 @@ export class GameManager {
       });
     } else if (effect.type === 'SCRAMBLE') {
       if (targetOpp) {
+        targetOpp.recordIncomingAttack(senderIdx, 'SCRAMBLE', 0);
         this.scramblePreview(targetOpp, effect.amount ?? 5);
         if (targetOpp.bot) targetOpp.bot.replan();
         const tIdx = this.players.indexOf(targetOpp);
@@ -1330,6 +1558,7 @@ export class GameManager {
       }
     } else if (effect.type === 'SPRINT') {
       if (targetOpp) {
+        targetOpp.recordIncomingAttack(senderIdx, 'SPRINT', 0);
         this.applySprintEffect(targetOpp, effect.amount ?? 3);
         const tIdx = this.players.indexOf(targetOpp);
         if (tIdx >= 0) this.spawnBoardFloatingText(tIdx, '⚡ SPRINT! 2x DROP SPEED', 150, 10 * 30, '#FF1493', 13);
@@ -1344,6 +1573,7 @@ export class GameManager {
       if (tIdx >= 0) this.spawnBoardFloatingText(tIdx, '♻ RECYCLE! GARBAGE → ITEMS', 150, 12 * 30, '#00E5FF', 13);
     } else if (effect.type === 'GRID_SHIFT') {
       if (targetOpp) {
+        targetOpp.recordIncomingAttack(senderIdx, 'GRID SHIFT', 0);
         targetOpp.grid.shiftHorizontally((effect.direction ?? 1) * 2);
         if (targetOpp.bot) targetOpp.bot.replan();
         const tIdx = this.players.indexOf(targetOpp);
@@ -1362,6 +1592,7 @@ export class GameManager {
       if (tIdx >= 0) this.spawnBoardFloatingText(tIdx, '👼 GUARDIAN ANGEL! -4 LINES', 150, 14 * 30, '#00FF88', 13);
     } else if (effect.type === 'ABILITY_FREEZE') {
       opponents.forEach(target => {
+        target.recordIncomingAttack(senderIdx, 'ABILITY FREEZE', 0);
         target.abilityFreezeTimer = effect.durationMs ?? 3000;
         const tIdx = this.players.indexOf(target);
         if (tIdx >= 0) this.spawnBoardFloatingText(tIdx, '❄ ABILITIES LOCKED!', 150, 11 * 30, '#38BDF8', 13);
@@ -1400,21 +1631,27 @@ export class GameManager {
       .map((p, idx) => ({ p, idx }))
       .filter(({ p }) => p.id !== source.id && !p.isToppedOut && (!this.isTeamMode || p.team !== source.team));
     if (opponents.length > 0) {
-      // In BR (FFA), randomly auto-target an opponent. Otherwise use selected target or first opponent.
-      const isBR = !this.isTeamMode && this.players.length > 2; // Approximate BR check
-      const targetEntry = isBR 
-        ? opponents[Math.floor(Math.random() * opponents.length)]
-        : ((source.selectedTargetIndex !== null && opponents.find(o => o.idx === source.selectedTargetIndex)) || opponents[0]);
+      const resolvedIdx = this.resolveOffensiveTargetIndex(source);
+      const targetEntry = (resolvedIdx !== null && opponents.find(o => o.idx === resolvedIdx))
+        || opponents[Math.floor(Math.random() * opponents.length)];
         
       source.freezeTetherVisual = { targetPlayerIndex: targetEntry.idx, timer: 650, maxTimer: 650 };
       AudioManager.playSfx('freeze');
 
       if (this.isOnline && this.state !== GameState.TUTORIAL) {
-        this.network?.sendClassAbility({ type: 'ABILITY_FREEZE', durationMs, targetIndex: targetEntry.idx });
+        this.network?.sendClassAbility({
+          type: 'ABILITY_FREEZE',
+          durationMs,
+          targetIndex: targetEntry.idx,
+          strategy: source.targetStrategy.getStrategy(),
+          botId: (source as any).botId,
+        });
         return;
       }
       // Local apply
+      const senderIdx = Math.max(0, this.players.indexOf(source));
       const target = targetEntry.p;
+      target.recordIncomingAttack(senderIdx, 'ABILITY FREEZE', 0);
       target.abilityFreezeTimer = durationMs;
       this.spawnBoardFloatingText(targetEntry.idx, '❄ ABILITIES LOCKED!', 150, 11 * 30, '#38BDF8', 13);
     }
@@ -1577,13 +1814,14 @@ export class GameManager {
       if (linesCleared >= 2) {
         const garbageCount = linesCleared - 1;
         if (this.isOnline) {
-          // In online mode, send garbage through the server.
-          // If a player's selectedTargetIndex is pointing to themselves (e.g. self-targeted support bot in BR),
-          // do NOT send targetIndex to server so server distributes to a valid random opponent.
-          const target = (player.selectedTargetIndex !== null && player.selectedTargetIndex !== pIdx)
-            ? player.selectedTargetIndex
-            : undefined;
-          this.network?.sendGarbage(garbageCount, target);
+          const resolvedIdx = this.resolveOffensiveTargetIndex(player);
+          const target = (resolvedIdx !== null && resolvedIdx !== pIdx) ? resolvedIdx : undefined;
+          this.network?.sendGarbage(
+            garbageCount,
+            target,
+            player.targetStrategy.getStrategy(),
+            (player as any).botId
+          );
         } else {
           this.distributeGarbage(player, garbageCount);
         }
@@ -1668,13 +1906,17 @@ export class GameManager {
 
     // After locking, send immediate grid + score sync for responsiveness
     if (this.isOnline && this.network && this.state !== GameState.TUTORIAL) {
-      this.network.sendGridUpdate(player.grid.matrix);
-      this.network.sendScoreUpdate({
-        score: player.scoreManager.score,
-        lines: player.scoreManager.totalLinesCleared,
-        combo: player.scoreManager.combo,
-        multiplier: player.scoreManager.scoreMultiplier,
-      });
+      const botId = (player as any).botId;
+      this.network.sendGridUpdate(player.grid.matrix, botId);
+      if (!botId) {
+        this.network.sendScoreUpdate({
+          score: player.scoreManager.score,
+          lines: player.scoreManager.totalLinesCleared,
+          combo: player.scoreManager.combo,
+          multiplier: player.scoreManager.scoreMultiplier,
+          kills: player.kills,
+        });
+      }
     }
 
     // Immediately spawn the next piece so top-out is detected on the locking frame
@@ -1699,9 +1941,10 @@ export class GameManager {
     const validOpponents = this.players.filter(p => p.id !== sender.id && !p.isToppedOut && (!this.isTeamMode || p.team !== sender.team));
     if (validOpponents.length === 0) return;
 
+    const resolvedIdx = this.resolveOffensiveTargetIndex(sender);
     let target = validOpponents[Math.floor(Math.random() * validOpponents.length)];
-    if (sender.selectedTargetIndex !== null && sender.selectedTargetIndex !== undefined) {
-      const explicitTarget = this.players[sender.selectedTargetIndex];
+    if (resolvedIdx !== null) {
+      const explicitTarget = this.players[resolvedIdx];
       if (explicitTarget && validOpponents.includes(explicitTarget)) {
         target = explicitTarget;
       }
@@ -1717,6 +1960,9 @@ export class GameManager {
     }
     const targetIdx = Math.max(0, this.players.indexOf(target));
     const senderIdx = Math.max(0, this.players.indexOf(sender));
+    if (senderIdx !== targetIdx) {
+      target.recordIncomingAttack(senderIdx, `+${count} GARBAGE`, count);
+    }
 
     if (target.shieldActive) {
       target.shieldActive = false;

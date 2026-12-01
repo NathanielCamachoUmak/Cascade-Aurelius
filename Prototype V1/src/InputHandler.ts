@@ -10,6 +10,10 @@ export const InputAction = {
   ABILITY_E: 'ABILITY_E',
   ULTIMATE: 'ULTIMATE',
   TARGET_NEXT: 'TARGET_NEXT',
+  TARGET_MODE_1: 'TARGET_MODE_1',
+  TARGET_MODE_2: 'TARGET_MODE_2',
+  TARGET_MODE_3: 'TARGET_MODE_3',
+  TARGET_MODE_4: 'TARGET_MODE_4',
 } as const;
 export type InputAction = typeof InputAction[keyof typeof InputAction];
 
@@ -38,6 +42,10 @@ export class InputHandler {
     R: InputAction.ULTIMATE,
     Shift: InputAction.ULTIMATE,
     Tab: InputAction.TARGET_NEXT,
+    '1': InputAction.TARGET_MODE_1,
+    '2': InputAction.TARGET_MODE_2,
+    '3': InputAction.TARGET_MODE_3,
+    '4': InputAction.TARGET_MODE_4,
   };
 
   private readonly DAS_DELAY = 170;
@@ -54,6 +62,9 @@ export class InputHandler {
   private initListeners() {
     window.addEventListener('keydown', event => {
       if (this.isFrozen) return;
+      const targetEl = event.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || targetEl?.isContentEditable) return;
       const action = this.keyMap[event.key];
       if (!action) return;
       event.preventDefault();

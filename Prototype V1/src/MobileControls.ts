@@ -122,12 +122,30 @@ export function initMobileControls() {
       #mc-right { bottom: 20px; left: 84px; font-size: 20px; }
       
       /* Right Control Pad (Hard/Soft drop, Rotations, Ultimate, Target) */
-      #mc-target { top: 0px; left: 4px; font-size: 11px; }
+      #mc-target { top: 0px; left: 4px; font-size: 9px; }
       #mc-r { top: 0px; left: 62px; }
       #mc-hdrop { top: 0px; left: 120px; font-size: 20px; }
       #mc-ccw { top: 64px; left: 8px; font-size: 18px; }
       #mc-cw { top: 64px; left: 104px; font-size: 18px; }
       #mc-sdrop { bottom: 12px; left: 56px; font-size: 20px; }
+
+      @keyframes mcRetaliatePulse {
+        0%, 100% {
+          box-shadow: 0 0 10px rgba(255, 20, 147, 0.55), inset 0 0 8px rgba(239, 68, 68, 0.35);
+          transform: scale(1);
+        }
+        50% {
+          box-shadow: 0 0 22px rgba(239, 68, 68, 0.95), inset 0 0 14px rgba(255, 20, 147, 0.65);
+          transform: scale(1.08);
+        }
+      }
+
+      #mc-target.mc-btn-urgent {
+        background: rgba(88, 12, 36, 0.92);
+        border-color: #FF3366 !important;
+        color: #FFFFFF !important;
+        animation: mcRetaliatePulse 0.65s ease-in-out infinite;
+      }
     </style>
     
     <!-- Left Hand: Abilities Q, E, Hold & Left/Right -->
@@ -151,8 +169,8 @@ export function initMobileControls() {
     <!-- Right Hand: Target, Ult R, Hard Drop, Rotations CCW/CW, Soft Drop -->
     <div class="mc-pad right-pad">
       <div class="mc-btn mc-btn-magenta" id="mc-target" data-key="Tab">
-        <span>TAB</span>
-        <span class="mc-btn-label">TARGET</span>
+        <span id="mc-target-main">AUTO</span>
+        <span class="mc-btn-label" id="mc-target-sub">SMART</span>
       </div>
       <div class="mc-btn mc-btn-magenta" id="mc-r" data-key="r">
         <span>R</span>
@@ -213,4 +231,55 @@ export function initMobileControls() {
     btn.addEventListener('mouseup', triggerKeyUp);
     btn.addEventListener('mouseleave', triggerKeyUp);
   });
+}
+
+export interface MobileTargetButtonState {
+  strategy: string;
+  autoSubMode?: 'RANDOM' | 'RUNAWAY_LEADER';
+  urgentRetaliate: boolean;
+  accentHex: string;
+}
+
+export function updateMobileTargetButton(state: MobileTargetButtonState) {
+  if (typeof document === 'undefined') return;
+  const btn = document.getElementById('mc-target');
+  const mainEl = document.getElementById('mc-target-main');
+  const subEl = document.getElementById('mc-target-sub');
+  if (!btn || !mainEl || !subEl) return;
+
+  if (state.urgentRetaliate) {
+    btn.classList.add('mc-btn-urgent');
+    mainEl.textContent = 'HIT!';
+    subEl.textContent = 'RETAL';
+    return;
+  }
+
+  btn.classList.remove('mc-btn-urgent');
+  btn.style.borderColor = state.accentHex;
+  btn.style.color = state.accentHex;
+
+  switch (state.strategy) {
+    case 'RETALIATE':
+      mainEl.textContent = 'RETAL';
+      subEl.textContent = 'COUNTER';
+      break;
+    case 'LEADER':
+    case 'HIGHEST_SCORE':
+      mainEl.textContent = 'LEAD';
+      subEl.textContent = 'TOP #1';
+      break;
+    case 'DANGER':
+      mainEl.textContent = 'K.O.';
+      subEl.textContent = 'DANGER';
+      break;
+    case 'MANUAL':
+      mainEl.textContent = 'PIN';
+      subEl.textContent = 'LOCKED';
+      break;
+    case 'AUTO':
+    default:
+      mainEl.textContent = 'AUTO';
+      subEl.textContent = state.autoSubMode === 'RUNAWAY_LEADER' ? 'LEADER!' : 'SMART';
+      break;
+  }
 }

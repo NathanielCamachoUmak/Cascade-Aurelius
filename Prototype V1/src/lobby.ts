@@ -1,4 +1,4 @@
-import { initMobileControls } from './MobileControls'
+import { initMobileControls, updateMobileTargetButton } from './MobileControls'
 import { initOrientationEnforcer, isMobileDevice } from './MobileOrientation'
 import './style.css'
 import { GameManager, GameState } from './GameManager'
@@ -75,8 +75,8 @@ canvas.addEventListener('pointerdown', (e: PointerEvent) => {
 
     if (clickX >= entry.offsetX - 4 && clickX <= entry.offsetX + bW + 4 &&
         clickY >= top && clickY <= bottom) {
-      myPlayer.selectedTargetIndex = i;
-      AudioManager.playSfx('menuSelect');
+      gameManager.setManualTarget(myPlayer, i);
+      // Handled inside setManualTarget
       break;
     }
   }
@@ -567,6 +567,300 @@ let brCullBannerTimerId: number | null = null;
 // Tracks the standings panel width so canvas.width expands correctly
 const BR_STANDINGS_W = 168;
 
+// ── Phase 2: Smart Target HUD Pin & Reactive Attacker Alert ───────────────────
+let smartTargetPinEl: HTMLElement | null = null;
+let floatingTargetAlertEl: HTMLElement | null = null;
+
+function ensureSmartTargetHudPin(): HTMLElement | null {
+  const host = document.getElementById('hud-p1-br');
+  if (!host) return null;
+  if (smartTargetPinEl && host.contains(smartTargetPinEl)) return smartTargetPinEl;
+
+  // Compact spacing on #hud-p1-br so Hold + Target Pin + Next + Stats fit cleanly
+  host.classList.remove('gap-4');
+  host.classList.add('gap-2.5');
+
+  const card = document.createElement('div');
+  card.id = 'smart-target-hud-pin';
+  card.className = 'hud-panel p-2.5 rounded-xl bg-card-bg/90 border border-neon-cyan/40 shadow-[0_0_16px_rgba(0,229,255,0.12)] text-left select-none';
+  card.innerHTML = `
+    <div class="flex items-center justify-between gap-1 mb-1.5">
+      <span class="text-[8px] font-pixel tracking-widest text-gray-400">TARGET MODE</span>
+      <span id="stp-mode-badge" class="text-[8px] font-pixel px-1.5 py-0.5 rounded border border-neon-cyan/50 text-neon-cyan bg-neon-cyan/10">SMART AUTO</span>
+    </div>
+    <div id="stp-submode" class="text-[9px] font-bold tracking-wider text-cyan-300/90 mb-2">RANDOM SCATTER</div>
+    <div class="grid grid-cols-4 gap-1 mb-2" role="group" aria-label="Smart target strategies">
+      <button type="button" data-stp-mode="AUTO" class="stp-mode-btn px-1 py-1 rounded border border-card-border bg-black/50 text-[7px] font-pixel text-gray-300 hover:text-white transition-colors" title="[1] Smart Auto (Random + Anti-Leader)">1·AUTO</button>
+      <button type="button" data-stp-mode="RETALIATE" class="stp-mode-btn px-1 py-1 rounded border border-card-border bg-black/50 text-[7px] font-pixel text-gray-300 hover:text-white transition-colors" title="[2] Retaliate (Counter Attacker)">2·RET</button>
+      <button type="button" data-stp-mode="LEADER" class="stp-mode-btn px-1 py-1 rounded border border-card-border bg-black/50 text-[7px] font-pixel text-gray-300 hover:text-white transition-colors" title="[3] Leader (#1 Score)">3·TOP</button>
+      <button type="button" data-stp-mode="DANGER" class="stp-mode-btn px-1 py-1 rounded border border-card-border bg-black/50 text-[7px] font-pixel text-gray-300 hover:text-white transition-colors" title="[4] K.O. Hunter (Highest Stack)">4·K.O</button>
+    </div>
+    <div class="rounded-lg bg-black/55 border border-card-border px-2 py-1.5">
+      <div class="flex items-center justify-between gap-1">
+        <span id="stp-target-name" class="text-[11px] font-bold text-white truncate max-w-[110px]">—</span>
+        <span id="stp-target-rank" class="text-[8px] font-pixel text-neon-yellow shrink-0">#—</span>
+      </div>
+      <div class="flex items-center justify-between text-[9px] text-gray-400 mt-0.5">
+        <span id="stp-target-score" class="tabular-nums">0 PTS</span>
+        <span id="stp-target-class" class="font-bold uppercase text-cyan-300">TANK</span>
+      </div>
+      <div class="mt-1.5 flex items-center gap-1.5">
+        <div class="flex-1 h-1.5 bg-slate-900 rounded-full overflow-hidden border border-white/10">
+          <div id="stp-danger-bar" class="h-full transition-all duration-150 rounded-full" style="width:0%;background:#10B981;"></div>
+        </div>
+        <span id="stp-danger-label" class="text-[8px] font-pixel text-gray-400 tabular-nums shrink-0">0%</span>
+      </div>
+    </div>
+    <button type="button" id="stp-attacker-alert" class="hidden mt-2 w-full text-left rounded-lg px-2 py-1.5 border border-pink-500 bg-pink-950/80 shadow-[0_0_14px_rgba(255,20,147,0.45)] transition-all cursor-pointer">
+      <div id="stp-attacker-line1" class="text-[8px] font-pixel text-pink-300 leading-snug truncate">⚠ HIT BY RIVAL</div>
+      <div id="stp-attacker-line2" class="text-[8px] font-bold text-white mt-0.5 tracking-wider">[TAB] SNAP TO RETALIATE</div>
+    </button>
+  `;
+
+  // Insert right at the top of #hud-p1-br for immediate visibility
+  host.insertBefore(card, host.firstChild);
+
+  card.querySelectorAll<HTMLButtonElement>('.stp-mode-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const mode = btn.getAttribute('data-stp-mode') as any;
+      const myIdx = gameManager.isOnline ? gameManager.myPlayerIndex : 0;
+      const me = gameManager.players[myIdx];
+      if (me && !me.isToppedOut && mode) {
+        gameManager.setPlayerTargetStrategy(me, mode);
+      }
+    });
+  });
+
+  const alertBtn = card.querySelector<HTMLButtonElement>('#stp-attacker-alert');
+  alertBtn?.addEventListener('click', () => {
+    const myIdx = gameManager.isOnline ? gameManager.myPlayerIndex : 0;
+    const me = gameManager.players[myIdx];
+    if (me && !me.isToppedOut) {
+      gameManager.setPlayerTargetStrategy(me, 'RETALIATE');
+    }
+  });
+
+  smartTargetPinEl = card;
+  return card;
+}
+
+function ensureFloatingTargetAlert(): HTMLElement {
+  if (floatingTargetAlertEl) return floatingTargetAlertEl;
+  const el = document.createElement('div');
+  el.id = 'floating-reactive-target-hud';
+  el.className = 'hidden fixed top-2 left-2 z-40 flex flex-col gap-1 max-w-[260px] pointer-events-auto select-none';
+  el.innerHTML = `
+    <div id="frt-target-pill" class="hidden items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-950/92 border border-cyan-400/50 shadow-[0_0_12px_rgba(0,229,255,0.2)] text-[9px]">
+      <span id="frt-mode" class="font-pixel text-[7px] text-neon-cyan">AUTO</span>
+      <span class="text-gray-500">→</span>
+      <span id="frt-name" class="font-bold text-white truncate max-w-[95px]">—</span>
+      <div class="w-10 h-1.5 bg-slate-800 rounded-full overflow-hidden border border-white/10 shrink-0">
+        <div id="frt-bar" class="h-full rounded-full" style="width:0%;background:#10B981;"></div>
+      </div>
+    </div>
+    <button type="button" id="frt-alert-pill" class="hidden text-left px-2.5 py-1.5 rounded-lg bg-pink-950/95 border border-pink-500 shadow-[0_0_18px_rgba(255,20,147,0.55)] cursor-pointer">
+      <div id="frt-alert-title" class="font-pixel text-[7.5px] text-pink-300 truncate">⚠ HIT BY RIVAL</div>
+      <div id="frt-alert-sub" class="text-[8px] font-bold text-white mt-0.5">[TAB] RETALIATE</div>
+    </button>
+  `;
+  document.body.appendChild(el);
+
+  el.querySelector('#frt-alert-pill')?.addEventListener('click', () => {
+    const myIdx = gameManager.isOnline ? gameManager.myPlayerIndex : 0;
+    const me = gameManager.players[myIdx];
+    if (me && !me.isToppedOut) {
+      gameManager.setPlayerTargetStrategy(me, 'RETALIATE');
+    }
+  });
+
+  floatingTargetAlertEl = el;
+  return el;
+}
+
+function hideSmartTargetHud() {
+  if (smartTargetPinEl) smartTargetPinEl.classList.add('hidden');
+  if (floatingTargetAlertEl) floatingTargetAlertEl.classList.add('hidden');
+}
+
+function updateSmartTargetHudPin(p1: Player, myIdx: number) {
+  if (gameManager.state !== GameState.PLAYING || gameManager.players.length <= 1) {
+    hideSmartTargetHud();
+    return;
+  }
+
+  const meta = p1.targetStrategy.getDisplayMeta();
+  const targetIdx = p1.selectedTargetIndex;
+  const targetP = (targetIdx !== null && targetIdx >= 0 && targetIdx < gameManager.players.length)
+    ? gameManager.players[targetIdx]
+    : null;
+
+  // Compute live rank by alive status + score
+  const rankedIndices = gameManager.players
+    .map((pl, idx) => ({
+      idx,
+      alive: !pl.isToppedOut && !pl.battleRoyalEliminated && !(pl as any).isCulled,
+      score: pl.scoreManager?.score ?? 0,
+    }))
+    .sort((a, b) => (a.alive !== b.alive ? (a.alive ? -1 : 1) : b.score - a.score));
+
+  const targetRank = targetIdx !== null ? rankedIndices.findIndex(r => r.idx === targetIdx) + 1 : 0;
+  const targetName = targetIdx !== null
+    ? (onlinePlayerSpecs[targetIdx]?.name || targetP?.id || `P${targetIdx + 1}`)
+    : 'No Rivals';
+  const targetScore = Math.round(targetP?.scoreManager?.score ?? 0);
+  const targetClassInfo = PLAYER_CLASSES.find(c => c.id === targetP?.playerClass);
+  const targetClassName = targetClassInfo?.name || targetP?.playerClass || '—';
+  const targetHeight = targetP && !targetP.isToppedOut ? gameManager.getMaxColumnHeight(targetP) : 0;
+  const dangerPct = Math.min(100, Math.round((targetHeight / 20) * 100));
+  const dangerColor = targetHeight >= 15 ? '#EF4444' : targetHeight >= 11 ? '#F59E0B' : '#10B981';
+
+  // Reactive Attacker Alert (strictly triggered AFTER incoming garbage or offensive ability)
+  const hasReactiveAlert =
+    p1.attackerAlertTimer > 0 &&
+    p1.lastAttackerIndex !== null &&
+    p1.lastAttackerIndex >= 0 &&
+    p1.lastAttackerIndex !== myIdx &&
+    p1.lastAttackerIndex < gameManager.players.length;
+
+  const attackerPlayer = hasReactiveAlert ? gameManager.players[p1.lastAttackerIndex!] : null;
+  const attackerAlive = Boolean(
+    attackerPlayer &&
+    !attackerPlayer.isToppedOut &&
+    !attackerPlayer.battleRoyalEliminated &&
+    !(attackerPlayer as any).isCulled
+  );
+  const attackerName = hasReactiveAlert
+    ? (onlinePlayerSpecs[p1.lastAttackerIndex!]?.name || attackerPlayer?.id || `P${p1.lastAttackerIndex! + 1}`)
+    : '';
+  const urgentRetaliate = Boolean(hasReactiveAlert && attackerAlive && p1.targetStrategy.getStrategy() !== 'RETALIATE');
+  const impactFlash = p1.attackerFlashTimer > 0;
+
+  // 1. Sync Mobile Control Pad Target Button
+  updateMobileTargetButton({
+    strategy: meta.strategy,
+    autoSubMode: p1.targetStrategy.getAutoSubMode(),
+    urgentRetaliate,
+    accentHex: meta.accentHex,
+  });
+
+  // 2. Update Desktop Sidebar Card (#hud-p1-br)
+  const pinCard = ensureSmartTargetHudPin();
+  const hudBrEl = document.getElementById('hud-p1-br');
+  const isBrSidebarVisible = Boolean(hudBrEl && !hudBrEl.classList.contains('hidden') && !isMobileDevice());
+
+  if (pinCard) {
+    pinCard.classList.toggle('hidden', !isBrSidebarVisible);
+    pinCard.style.borderColor = impactFlash ? '#FF3366' : `${meta.accentHex}66`;
+
+    const badgeEl = pinCard.querySelector<HTMLElement>('#stp-mode-badge');
+    if (badgeEl) {
+      badgeEl.textContent = meta.shortLabel;
+      badgeEl.style.color = meta.accentHex;
+      badgeEl.style.borderColor = `${meta.accentHex}88`;
+      badgeEl.style.backgroundColor = `${meta.accentHex}1A`;
+    }
+
+    const subEl = pinCard.querySelector<HTMLElement>('#stp-submode');
+    if (subEl) {
+      subEl.textContent = meta.subLabel;
+      subEl.style.color = meta.accentHex;
+    }
+
+    pinCard.querySelectorAll<HTMLButtonElement>('.stp-mode-btn').forEach(btn => {
+      const m = btn.getAttribute('data-stp-mode');
+      const active = m === meta.strategy || (m === 'LEADER' && meta.strategy === 'HIGHEST_SCORE');
+      btn.style.borderColor = active ? meta.accentHex : '#2A2245';
+      btn.style.color = active ? meta.accentHex : '#9CA3AF';
+      btn.style.backgroundColor = active ? `${meta.accentHex}22` : 'rgba(0,0,0,0.45)';
+    });
+
+    const tNameEl = pinCard.querySelector<HTMLElement>('#stp-target-name');
+    if (tNameEl) tNameEl.textContent = targetName;
+    const tRankEl = pinCard.querySelector<HTMLElement>('#stp-target-rank');
+    if (tRankEl) tRankEl.textContent = targetRank > 0 ? `#${targetRank}` : '#—';
+    const tScoreEl = pinCard.querySelector<HTMLElement>('#stp-target-score');
+    if (tScoreEl) tScoreEl.textContent = `${targetScore.toLocaleString()} PTS`;
+    const tClassEl = pinCard.querySelector<HTMLElement>('#stp-target-class');
+    if (tClassEl) tClassEl.textContent = targetClassName;
+
+    const dBarEl = pinCard.querySelector<HTMLElement>('#stp-danger-bar');
+    if (dBarEl) {
+      dBarEl.style.width = `${dangerPct}%`;
+      dBarEl.style.backgroundColor = dangerColor;
+    }
+    const dLabelEl = pinCard.querySelector<HTMLElement>('#stp-danger-label');
+    if (dLabelEl) {
+      dLabelEl.textContent = `${dangerPct}%`;
+      dLabelEl.style.color = dangerColor;
+    }
+
+    const alertBtn = pinCard.querySelector<HTMLElement>('#stp-attacker-alert');
+    if (alertBtn) {
+      alertBtn.classList.toggle('hidden', !hasReactiveAlert);
+      if (hasReactiveAlert) {
+        alertBtn.style.borderColor = impactFlash ? '#FFFFFF' : '#FF1493';
+        alertBtn.style.backgroundColor = impactFlash ? 'rgba(190, 24, 93, 0.92)' : 'rgba(80, 7, 36, 0.88)';
+        const l1 = alertBtn.querySelector<HTMLElement>('#stp-attacker-line1');
+        const l2 = alertBtn.querySelector<HTMLElement>('#stp-attacker-line2');
+        if (l1) l1.textContent = `⚠ HIT: ${attackerName} (${p1.lastAttackLabel || 'ATTACK'})`;
+        if (l2) {
+          l2.textContent = urgentRetaliate
+            ? '[TAB] SNAP TO RETALIATE'
+            : (attackerAlive ? '🛡 COUNTER-LOCKED!' : '☠ ATTACKER ELIMINATED');
+        }
+      }
+    }
+  }
+
+  // 3. Update Floating Compact HUD (Mobile BR/FFA/TDM + Duo Reactive Hit Alert)
+  const floatEl = ensureFloatingTargetAlert();
+  const isMobile = isMobileDevice();
+  const showCompactTargetPill = isMobile && gameManager.players.length > 2;
+  const showFloatingAlert = !isBrSidebarVisible && hasReactiveAlert;
+
+  if (!showCompactTargetPill && !showFloatingAlert) {
+    floatEl.classList.add('hidden');
+  } else {
+    floatEl.classList.remove('hidden');
+    const fTargetPill = floatEl.querySelector<HTMLElement>('#frt-target-pill');
+    if (fTargetPill) {
+      fTargetPill.classList.toggle('hidden', !showCompactTargetPill);
+      fTargetPill.classList.toggle('flex', showCompactTargetPill);
+      if (showCompactTargetPill) {
+        fTargetPill.style.borderColor = `${meta.accentHex}88`;
+        const fm = fTargetPill.querySelector<HTMLElement>('#frt-mode');
+        const fn = fTargetPill.querySelector<HTMLElement>('#frt-name');
+        const fb = fTargetPill.querySelector<HTMLElement>('#frt-bar');
+        if (fm) {
+          fm.textContent = meta.shortLabel;
+          fm.style.color = meta.accentHex;
+        }
+        if (fn) fn.textContent = targetName;
+        if (fb) {
+          fb.style.width = `${dangerPct}%`;
+          fb.style.backgroundColor = dangerColor;
+        }
+      }
+    }
+
+    const fAlertPill = floatEl.querySelector<HTMLElement>('#frt-alert-pill');
+    if (fAlertPill) {
+      fAlertPill.classList.toggle('hidden', !showFloatingAlert);
+      if (showFloatingAlert) {
+        fAlertPill.style.borderColor = impactFlash ? '#FFFFFF' : '#FF1493';
+        const ft = fAlertPill.querySelector<HTMLElement>('#frt-alert-title');
+        const fs = fAlertPill.querySelector<HTMLElement>('#frt-alert-sub');
+        if (ft) ft.textContent = `⚠ HIT: ${attackerName} (${p1.lastAttackLabel || 'ATTACK'})`;
+        if (fs) {
+          fs.textContent = urgentRetaliate
+            ? (isMobile ? 'TAP [HIT!] TO RETALIATE' : '[TAB] SNAP TO RETALIATE')
+            : '🛡 COUNTER-LOCKED!';
+        }
+      }
+    }
+  }
+}
+
 function ensureBattleRoyalHud() {
   if (battleRoyalHud) return battleRoyalHud;
   const hud = document.createElement('section');
@@ -899,7 +1193,7 @@ function wireGameCallbacks(network: NetworkManager) {
     lobby.hide();
     screenPostGame.classList.remove('hidden');
     screenPostGame.classList.add('flex');
-    gameHud.classList.add('hidden'); document.body.classList.remove('game-active');
+    gameHud.classList.add('hidden'); document.body.classList.remove('game-active'); hideSmartTargetHud();
 
     const me = gameManager.players[gameManager.myPlayerIndex];
     const myTeam = me?.team ?? null;
@@ -2184,6 +2478,18 @@ function renderPlayer(player: Player, index: number, isDuo: boolean) {
     tCtx.restore();
   }
 
+  // Phase 2: Reactive Attacker Hit Flash on Local Board
+  if (isMyPlayer && player.attackerFlashTimer > 0) {
+    const hitAlpha = Math.max(0, player.attackerFlashTimer / 900);
+    tCtx.save();
+    tCtx.strokeStyle = `rgba(255, 20, 147, ${0.4 + hitAlpha * 0.6})`;
+    tCtx.lineWidth = 4.5;
+    tCtx.shadowColor = '#FF1493';
+    tCtx.shadowBlur = 22 * hitAlpha;
+    tCtx.strokeRect(offsetX + 2, offsetY + 2, boardPixelW - 4, boardPixelH - 4);
+    tCtx.restore();
+  }
+
   const headerH = layoutEntry?.headerHeight || 36;
   const cardH = layoutEntry?.cardHeight || 54;
   const myPlayer = gameManager.players[gameManager.myPlayerIndex ?? 0];
@@ -3211,7 +3517,33 @@ function render() {
         : `${Math.round(p1.classMeter)}/${classInfo1.ultimateCost} LINES · TAB: ${targetName}${activeSuffix}`;
       setWidth('ability-fill-p1', `${Math.min(100, (p1.classMeter / classInfo1.ultimateCost) * 100)}%`); setWidth('ability-fill-p1-br', `${Math.min(100, (p1.classMeter / classInfo1.ultimateCost) * 100)}%`);
       abilityReadyP1.classList.toggle('hidden', isFrozen1 || p1.classMeter < classInfo1.ultimateCost);
+
+      // Sync BR/Multiplayer sidebar ability HUD (-p1-br)
+      const qClassBr = `text-[9px] font-bold ${isFrozen1 ? 'text-neon-pink' : (qCooldown > 0 ? 'text-gray-500' : 'text-neon-cyan')}`;
+      const eClassBr = `text-[9px] font-bold ${isFrozen1 ? 'text-neon-pink' : (eUnavailable ? 'text-gray-500' : 'text-neon-yellow')}`;
+      const stratMeta = p1.targetStrategy.getDisplayMeta();
+      const rStatusText = isFrozen1
+        ? `🔒 ABILITIES FROZEN (${freezeSec1}s)`
+        : `${Math.round(p1.classMeter)}/${classInfo1.ultimateCost} LINES · [${stratMeta.shortLabel}] ${targetName}${activeSuffix}`;
+      abilityRStatusP1.innerText = rStatusText;
+
+      setText('ability-q-label-p1-br', classInfo1.abilityQName.toUpperCase());
+      setText('ability-q-status-p1-br', qStatus);
+      const qBrEl = document.getElementById('ability-q-status-p1-br');
+      if (qBrEl) qBrEl.className = qClassBr;
+
+      setText('ability-e-label-p1-br', classInfo1.abilityEName.toUpperCase());
+      setText('ability-e-status-p1-br', eStatus);
+      const eBrEl = document.getElementById('ability-e-status-p1-br');
+      if (eBrEl) eBrEl.className = eClassBr;
+
+      setText('ability-label-p1-br', classInfo1.ultimateName.toUpperCase());
+      setText('ability-r-status-p1-br', rStatusText);
+      const rReadyBr = document.getElementById('ability-ready-p1-br');
+      if (rReadyBr) rReadyBr.classList.toggle('hidden', isFrozen1 || p1.classMeter < classInfo1.ultimateCost);
     }
+
+    updateSmartTargetHudPin(p1, myIdx);
   }
 
   // Update UI for Player 2 (opponent / bot)
@@ -3358,7 +3690,7 @@ function handleOfflineGameOver() {
   AudioManager.playMusic('menu');
   updateNavHighlight('nav-modes');
   preGameOverlay.classList.add('hidden');
-  gameHud.classList.add('hidden'); document.body.classList.remove('game-active');
+  gameHud.classList.add('hidden'); document.body.classList.remove('game-active'); hideSmartTargetHud();
   gameHud.classList.remove('flex');
   lobby.hide();
   uiLayer.classList.remove('hidden');
@@ -3417,7 +3749,7 @@ window.addEventListener('keydown', (e: any) => {
 function returnToLobbyAuth() {
   AudioManager.playMusic('menu');
   gameManager.state = GameState.MAIN_MENU;
-  gameHud.classList.add('hidden'); document.body.classList.remove('game-active');
+  gameHud.classList.add('hidden'); document.body.classList.remove('game-active'); hideSmartTargetHud();
   gameHud.classList.remove('flex');
 
   // Disconnect from server and reset lobby component to auth panel
@@ -3444,7 +3776,7 @@ function returnToLobbyAuth() {
 function returnToMenu() {
   AudioManager.playMusic('menu');
   gameManager.state = GameState.MAIN_MENU;
-  gameHud.classList.add('hidden'); document.body.classList.remove('game-active');
+  gameHud.classList.add('hidden'); document.body.classList.remove('game-active'); hideSmartTargetHud();
   gameHud.classList.remove('flex');
 
   // Disconnect from server and reset lobby component

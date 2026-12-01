@@ -1301,37 +1301,67 @@ io.on('connection', socket => {
     }
   });
 
-  socket.on('send-garbage', ({ count, targetIndex, strategy }) => {
+  const resolveSenderEntry = (room, socketId, botId) => {
+    if (!room) return [null, null];
+    if (botId) {
+      const botPlayer = room.players.get(botId);
+      if (botPlayer && botPlayer.isBot && botPlayer.ownerId === socketId) {
+        return [botId, botPlayer];
+      }
+      return [null, null];
+    }
+    return [socketId, room.players.get(socketId) || null];
+  };
+
+  socket.on('send-garbage', ({ count, targetIndex, strategy, botId }) => {
     const roomId = socket.data.roomId;
     const room = roomId && rooms.get(roomId);
-    const sender = room?.players.get(socket.id);
-    if (!room || !sender || room.phase !== 'in-game') return;
+    const [senderId, sender] = resolveSenderEntry(room, socket.id, botId);
+    if (!room || !senderId || !sender || room.phase !== 'in-game') return;
 
     const requested = Math.max(0, Math.min(20, Math.floor(Number(count) || 0)));
     if (requested === 0) return;
     const scaled = Math.max(1, Math.round(requested * activeGarbageRate(room)));
 
     const validOpponents = Array.from(room.players.entries()).filter(([id, player]) => {
-      const isOpponent = room.mode.isTeamMode ? player.team !== sender.team : id !== socket.id;
-      return id !== socket.id && isOpponent && player.state === 'playing';
+      const isOpponent = room.mode.isTeamMode ? player.team !== sender.team : id !== senderId;
+      return id !== senderId && isOpponent && player.state === 'playing';
     });
 
     if (validOpponents.length === 0) return;
 
     let targetEntry = null;
 
-    // Resolve Strategy-Based Targeting
-    if (strategy === 'HIGHEST_SCORE') {
-      targetEntry = [...validOpponents].sort((a, b) => (b[1].score || 0) - (a[1].score || 0))[0];
-    } else if (strategy === 'LOWEST_SCORE') {
-      targetEntry = [...validOpponents].sort((a, b) => (a[1].score || 0) - (b[1].score || 0))[0];
-    } else if (strategy === 'NEIGHBOR_LEFT' || strategy === 'NEIGHBOR_RIGHT') {
-      const sortedByPos = [...validOpponents].sort((a, b) => a[1].index - b[1].index);
-      targetEntry = strategy === 'NEIGHBOR_LEFT' ? sortedByPos[0] : sortedByPos[sortedByPos.length - 1];
+    if (targetIndex !== undefined && targetIndex !== null) {
+      targetEntry = validOpponents.find(([, player]) => player.index === targetIndex);
     }
 
-    if (!targetEntry && targetIndex !== undefined && targetIndex !== null) {
-      targetEntry = validOpponents.find(([, player]) => player.index === targetIndex);
+    // Fallback Strategy-Based Targeting (when targetIndex is omitted or target just topped out)
+    if (!targetEntry) {
+      if (strategy === 'LEADER' || strategy === 'HIGHEST_SCORE') {
+        targetEntry = [...validOpponents].sort((a, b) => (b[1].score || 0) - (a[1].score || 0))[0];
+      } else if (strategy === 'LOWEST_SCORE') {
+        targetEntry = [...validOpponents].sort((a, b) => (a[1].score || 0) - (b[1].score || 0))[0];
+      } else if (strategy === 'NEIGHBOR_LEFT' || strategy === 'NEIGHBOR_RIGHT') {
+        const sortedByPos = [...validOpponents].sort((a, b) => a[1].index - b[1].index);
+        targetEntry = strategy === 'NEIGHBOR_LEFT' ? sortedByPos[0] : sortedByPos[sortedByPos.length - 1];
+      } else if (strategy === 'AUTO') {
+        const sortedByScore = [...validOpponents].sort((a, b) => (b[1].score || 0) - (a[1].score || 0));
+        const topOpp = sortedByScore[0];
+        const senderScore = sender.score || 0;
+        const allScores = [senderScore, ...validOpponents.map(([, p]) => p.score || 0)].sort((a, b) => b - a);
+        const runnerUp = allScores[1] || 0;
+        const topScore = topOpp?.[1]?.score || 0;
+        if (
+          topOpp &&
+          topScore >= 3000 &&
+          senderScore < topScore &&
+          (topScore - runnerUp) >= 2500 &&
+          (runnerUp === 0 || topScore / runnerUp >= 1.35)
+        ) {
+          targetEntry = topOpp;
+        }
+      }
     }
 
     if (!targetEntry) {
@@ -1343,41 +1373,45 @@ io.on('connection', socket => {
     io.to(socketTargetId).emit('receive-garbage', { count: scaled, fromIndex: sender.index, targetIndex: targetPlayer.index });
   });
 
-  socket.on('reflect-garbage', ({ targetIndex, count }) => {
+  socket.on('reflect-garbage', ({ targetIndex, count, botId }) => {
     const roomId = socket.data.roomId;
     const room = roomId && rooms.get(roomId);
-    const sender = room?.players.get(socket.id);
-    if (!room || !sender || room.phase !== 'in-game') return;
+    const [senderId, sender] = resolveSenderEntry(room, socket.id, botId);
+    if (!room || !senderId || !sender || room.phase !== 'in-game') return;
     const targetEntry = Array.from(room.players.entries()).find(([, player]) => player.index === targetIndex && player.state === 'playing');
     if (!targetEntry) return;
     const [targetId, target] = targetEntry;
-    const isOpponent = room.mode.isTeamMode ? target.team !== sender.team : targetId !== socket.id;
+    const isOpponent = room.mode.isTeamMode ? target.team !== sender.team : targetId !== senderId;
     if (!isOpponent) return;
     const socketTargetId = target.isBot ? target.ownerId : targetId;
     io.to(socketTargetId).emit('receive-garbage', { count: Math.max(1, Math.min(20, Number(count) || 0)), fromIndex: sender.index, targetIndex: target.index });
   });
 
-  socket.on('class-ability', ({ type, durationMs, amount, direction, targetIndex, strategy }) => {
+  socket.on('class-ability', ({ type, durationMs, amount, direction, targetIndex, strategy, botId }) => {
     const roomId = socket.data.roomId;
     const room = roomId && rooms.get(roomId);
-    const sender = room?.players.get(socket.id);
-    if (!room || !sender || room.phase !== 'in-game') return;
+    const [senderId, sender] = resolveSenderEntry(room, socket.id, botId);
+    if (!room || !senderId || !sender || room.phase !== 'in-game') return;
 
     const opponents = Array.from(room.players.entries()).filter(([id, player]) => {
-      if (id === socket.id || player.state !== 'playing') return false;
+      if (id === senderId || player.state !== 'playing') return false;
       return room.mode.isTeamMode ? player.team !== sender.team : true;
     });
 
     let selectedOpponent = null;
-    if (strategy === 'HIGHEST_SCORE') {
-      selectedOpponent = [...opponents].sort((a, b) => (b[1].score || 0) - (a[1].score || 0))[0];
-    } else if (strategy === 'LOWEST_SCORE') {
-      selectedOpponent = [...opponents].sort((a, b) => (a[1].score || 0) - (b[1].score || 0))[0];
-    }
-    if (!selectedOpponent && targetIndex !== undefined && targetIndex !== null) {
+    if (targetIndex !== undefined && targetIndex !== null) {
       selectedOpponent = opponents.find(([, player]) => player.index === targetIndex);
     }
-    if (!selectedOpponent) selectedOpponent = opponents[0];
+    if (!selectedOpponent) {
+      if (strategy === 'LEADER' || strategy === 'HIGHEST_SCORE') {
+        selectedOpponent = [...opponents].sort((a, b) => (b[1].score || 0) - (a[1].score || 0))[0];
+      } else if (strategy === 'LOWEST_SCORE') {
+        selectedOpponent = [...opponents].sort((a, b) => (a[1].score || 0) - (b[1].score || 0))[0];
+      }
+    }
+    if (!selectedOpponent && opponents.length > 0) {
+      selectedOpponent = opponents[Math.floor(Math.random() * opponents.length)];
+    }
 
     const safeDuration = Math.max(0, Math.min(10_000, Number(durationMs) || 0));
     const safeAmount = Math.max(0, Math.min(20, Number(amount) || 0));
@@ -1386,51 +1420,56 @@ io.on('connection', socket => {
       opponents.forEach(([id, player]) => {
         const socketId = player.isBot ? player.ownerId : id;
         const payload = dataFactory(player);
-        if (typeof payload === 'object' && payload !== null) payload.targetIndex = player.index;
+        if (typeof payload === 'object' && payload !== null) {
+          payload.targetIndex = player.index;
+          if (payload.fromIndex === undefined) payload.fromIndex = sender.index;
+        }
         io.to(socketId).emit(eventName, payload);
       });
     };
 
     if (type === 'QUICKSILVER' || type === 'CHAOS') {
-      emitToOpponents('class-effect', () => ({ type, durationMs: safeDuration }));
+      emitToOpponents('class-effect', () => ({ type, durationMs: safeDuration, fromIndex: sender.index }));
     } else if (type === 'ABILITY_FREEZE') {
-      emitToOpponents('class-effect', () => ({ type: 'ABILITY_FREEZE', durationMs: safeDuration || 3000 }));
+      emitToOpponents('class-effect', () => ({ type: 'ABILITY_FREEZE', durationMs: safeDuration || 3000, fromIndex: sender.index }));
     } else if (type === 'SPRINT' && selectedOpponent) {
       const socketId = selectedOpponent[1].isBot ? selectedOpponent[1].ownerId : selectedOpponent[0];
-      io.to(socketId).emit('class-effect', { type: 'SPRINT', amount: Math.max(1, Math.min(5, safeAmount || 3)), targetIndex: selectedOpponent[1].index });
+      io.to(socketId).emit('class-effect', { type: 'SPRINT', amount: Math.max(1, Math.min(5, safeAmount || 3)), targetIndex: selectedOpponent[1].index, fromIndex: sender.index });
     } else if (type === 'SCRAMBLE' && selectedOpponent) {
       const socketId = selectedOpponent[1].isBot ? selectedOpponent[1].ownerId : selectedOpponent[0];
-      io.to(socketId).emit('class-effect', { type: 'SCRAMBLE', amount: Math.max(1, Math.min(5, safeAmount || 5)), targetIndex: selectedOpponent[1].index });
+      io.to(socketId).emit('class-effect', { type: 'SCRAMBLE', amount: Math.max(1, Math.min(5, safeAmount || 5)), targetIndex: selectedOpponent[1].index, fromIndex: sender.index });
     } else if (type === 'GRID_SHIFT' && selectedOpponent) {
       const socketId = selectedOpponent[1].isBot ? selectedOpponent[1].ownerId : selectedOpponent[0];
-      io.to(socketId).emit('class-effect', { type: 'GRID_SHIFT', direction: direction === -1 ? -1 : 1, targetIndex: selectedOpponent[1].index });
+      io.to(socketId).emit('class-effect', { type: 'GRID_SHIFT', direction: direction === -1 ? -1 : 1, targetIndex: selectedOpponent[1].index, fromIndex: sender.index });
     } else if (type === 'EARTHQUAKE') {
       emitToOpponents('receive-garbage', (player) => ({ count: safeAmount || 4, fromIndex: sender.index, targetIndex: player.index }));
     } else if (type === 'RECYCLE') {
+      const ownerSockId = sender.isBot ? sender.ownerId : senderId;
       if (room.mode.id === 'battle-royale') {
-        io.to(socket.id).emit('class-effect', { type: 'RECYCLE', amount: safeAmount || 4, targetIndex: sender.index });
+        io.to(ownerSockId).emit('class-effect', { type: 'RECYCLE', amount: safeAmount || 4, targetIndex: sender.index });
         return;
       }
       const allies = room.mode.isTeamMode
-        ? Array.from(room.players.entries()).filter(([id, player]) => id !== socket.id && player.team === sender.team && player.state === 'playing')
+        ? Array.from(room.players.entries()).filter(([id, player]) => id !== senderId && player.team === sender.team && player.state === 'playing')
         : null;
       const selectedAlly = (targetIndex !== undefined && targetIndex !== null)
         ? allies?.find(([, player]) => player.index === targetIndex)
         : null;
-      const targetSockId = selectedAlly ? (selectedAlly[1].isBot ? selectedAlly[1].ownerId : selectedAlly[0]) : socket.id;
+      const targetSockId = selectedAlly ? (selectedAlly[1].isBot ? selectedAlly[1].ownerId : selectedAlly[0]) : ownerSockId;
       io.to(targetSockId).emit('class-effect', { type: 'RECYCLE', amount: safeAmount || 4, targetIndex: selectedAlly ? selectedAlly[1].index : sender.index });
     } else if (type === 'GUARDIAN_ANGEL') {
+      const ownerSockId = sender.isBot ? sender.ownerId : senderId;
       if (room.mode.id === 'battle-royale') {
-        io.to(socket.id).emit('class-effect', { type: 'GUARDIAN_ANGEL', amount: safeAmount || 4, targetIndex: sender.index });
+        io.to(ownerSockId).emit('class-effect', { type: 'GUARDIAN_ANGEL', amount: safeAmount || 4, targetIndex: sender.index });
         return;
       }
       const allies = room.mode.isTeamMode
-        ? Array.from(room.players.entries()).filter(([id, player]) => id !== socket.id && player.team === sender.team && player.state === 'playing')
+        ? Array.from(room.players.entries()).filter(([id, player]) => id !== senderId && player.team === sender.team && player.state === 'playing')
         : null;
       const selectedAlly = (targetIndex !== undefined && targetIndex !== null)
         ? allies?.find(([, player]) => player.index === targetIndex)
         : null;
-      const targetSockId = selectedAlly ? (selectedAlly[1].isBot ? selectedAlly[1].ownerId : selectedAlly[0]) : socket.id;
+      const targetSockId = selectedAlly ? (selectedAlly[1].isBot ? selectedAlly[1].ownerId : selectedAlly[0]) : ownerSockId;
       io.to(targetSockId).emit('class-effect', { type: 'GUARDIAN_ANGEL', amount: safeAmount || 4, targetIndex: selectedAlly ? selectedAlly[1].index : sender.index });
     } else if (selectedOpponent) {
       const targetSockId = selectedOpponent[1].isBot ? selectedOpponent[1].ownerId : selectedOpponent[0];
@@ -1440,6 +1479,7 @@ io.on('connection', socket => {
         amount: safeAmount,
         direction,
         targetIndex: selectedOpponent[1].index,
+        fromIndex: sender.index,
       });
     }
   });

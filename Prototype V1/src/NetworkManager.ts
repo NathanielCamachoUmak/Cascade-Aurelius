@@ -100,6 +100,9 @@ export interface ClassEffectData {
   amount?: number;
   direction?: -1 | 1;
   targetIndex?: number;
+  fromIndex?: number;
+  strategy?: string;
+  botId?: string;
 }
 
 // In production, set VITE_SERVER_URL in Vercel to your public tunnel URL.
@@ -403,16 +406,16 @@ export class NetworkManager {
     this.socket.emit("game-over", { winnerName });
   }
 
-  public sendGarbage(count: number, targetIndex?: number) {
-    this.socket.emit("send-garbage", { count, targetIndex });
+  public sendGarbage(count: number, targetIndex?: number, strategy?: string, botId?: string) {
+    this.socket.emit("send-garbage", { count, targetIndex, strategy, botId });
   }
 
   public sendClassAbility(effect: ClassEffectData) {
     this.socket.emit("class-ability", effect);
   }
 
-  public sendReflectedGarbage(targetIndex: number, count: number) {
-    this.socket.emit("reflect-garbage", { targetIndex, count });
+  public sendReflectedGarbage(targetIndex: number, count: number, botId?: string) {
+    this.socket.emit("reflect-garbage", { targetIndex, count, botId });
   }
 
   public sendRibbon(message: string) {

@@ -5,6 +5,7 @@ import { ItemManager } from './ItemManager';
 import { ScoreManager } from './ScoreManager';
 import { AIBot, type Difficulty } from './AIBot';
 import { type PlayerClass } from './PlayerClass';
+import { TargetStrategy } from './TargetStrategy';
 
 export type ActiveClassEffect = 'TIME_WARP' | 'QUICKSILVER' | 'CHAOS' | 'ABILITY_FREEZE' | null;
 
@@ -70,6 +71,11 @@ export class Player {
   public tdmRespawnTimer = 0; // ms remaining on 3s TDM reboot
   public tdmRespawnMax = 3000;
   public lastAttackerIndex: number | null = null;
+  public targetStrategy: TargetStrategy = new TargetStrategy();
+  public recentAttackers: Map<number, { lastHitAt: number; totalLines: number; lastAttackLabel: string }> = new Map();
+  public attackerAlertTimer = 0;
+  public attackerFlashTimer = 0;
+  public lastAttackLabel = '';
 
   constructor(id: string, isBot = false, botDifficulty: Difficulty = 'HARD', listenToKeyboard = true, playerClass: PlayerClass = 'TANK') {
     this.id = id;
@@ -100,6 +106,11 @@ export class Player {
     this.battleRoyalEliminated = false;
     this.tdmRespawnTimer = 0;
     this.lastAttackerIndex = null;
+    this.targetStrategy = new TargetStrategy();
+    this.recentAttackers.clear();
+    this.attackerAlertTimer = 0;
+    this.attackerFlashTimer = 0;
+    this.lastAttackLabel = '';
     this.classMeter = 0;
     this.activeEffectType = null;
     this.activeEffectTimer = 0;
@@ -128,5 +139,32 @@ export class Player {
     this.shieldDeflectTimer = 0;
     this.garbageEaterTimer = 0;
     this.freezeTetherVisual = null;
+  }
+
+  /**
+   * Records a reactive incoming attack (garbage or offensive ability) so
+   * the Attacker Alert banner flashes and RETALIATE can lock onto the sender.
+   */
+  public recordIncomingAttack(fromIndex: number, attackLabel: string, lines: number = 0, now: number = Date.now()) {
+    if (!Number.isInteger(fromIndex) || fromIndex < 0) return;
+    this.lastAttackerIndex = fromIndex;
+    this.lastAttackLabel = attackLabel;
+    this.attackerAlertTimer = 6000; // 6s reactive warning & instant-Tab window
+    this.attackerFlashTimer = 900;  // 0.9s high-intensity impact flash
+
+    const prev = this.recentAttackers.get(fromIndex);
+    this.recentAttackers.set(fromIndex, {
+      lastHitAt: now,
+      totalLines: (prev?.totalLines ?? 0) + Math.max(0, lines),
+      lastAttackLabel: attackLabel,
+    });
+  }
+
+  public pruneRecentAttackers(now: number = Date.now(), retentionMs: number = 15000) {
+    for (const [idx, info] of this.recentAttackers.entries()) {
+      if (now - info.lastHitAt > retentionMs) {
+        this.recentAttackers.delete(idx);
+      }
+    }
   }
 }
